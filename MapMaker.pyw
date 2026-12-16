@@ -33,7 +33,7 @@ OUTPUT = ("biomes.png", "dtm.raw", "dtm_processed.raw", "main.ttw",
           "splat3.png", "splat3_half.png", "splat3_processed.png",
           "splat4.png", "splat4_half.png", "splat4_processed.png", "checksums.txt")
 LAYERS = (
-    ("Height map", "height.raw", "*.raw", "16-bit RAW · full size"),
+    ("Height map", "height.raw", ("*.raw", "*.png"), "16-bit RAW / PNG · full size"),
     ("Biome map", "biomes.rgba", "*.png", "biome colors · full size"),
     ("Water mask", "water.mask", "*.png", "white = water · full size"),
     ("Road map", "roads.rgba", "*.png", "splat3.png · full size"),
@@ -139,8 +139,27 @@ def check_cancel(cancel):
 def prepare_layer(source, destination, size, report=None, cancel=None):
     check_cancel(cancel)
     if destination.name == "height.raw":
+        if source.suffix.lower() == ".png":
+            with Image.open(source) as image:
+                if image.format != "PNG" or image.mode not in ("I", "I;16", "I;16L", "I;16B"):
+                    raise ValueError(f"{source.name} must be a 16-bit grayscale PNG height map. "
+                                     "8-bit, RGB and RGBA images are not supported for height maps.")
+                if image.size != (size, size):
+                    raise ValueError(f"{source.name} must be a {size} × {size} PNG height map. "
+                                     f"Received {image.width} × {image.height}.")
+                # Decode PNG samples without scaling or reducing their precision.
+                # Convert small strips to explicit little-endian, south-first RAW,
+                # matching image-style RAW and the other image layers.
+                with destination.open("wb") as output:
+                    for end in range(size, 0, -128):
+                        check_cancel(cancel)
+                        strip = image.crop((0, max(0, end - 128), size, end))
+                        strip = strip.transpose(Image.Transpose.FLIP_TOP_BOTTOM).convert("I;16")
+                        output.write(strip.tobytes("raw", "I;16"))
+            return
         if source.stat().st_size != size * size * 2:
-            raise ValueError(f"The height map must contain {size} × {size} little-endian 16-bit samples.")
+            raise ValueError(f"The RAW height map must contain {size} × {size} little-endian 16-bit samples. "
+                             "You can also select a full-size 16-bit grayscale PNG.")
         if source.name.lower() in NATIVE_HEIGHT_FILES:
             shutil.copyfile(source, destination)
             return
