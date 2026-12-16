@@ -1,5 +1,8 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
+using System.Collections;
+using System.Diagnostics;
 using HarmonyLib;
 using UnityEngine;
 using WorldGenerationEngineFinal;
@@ -11,6 +14,18 @@ public sealed class WorldBridge : IModApi
     private const int MaxEncodedWaterElevation = 249;
     private const string WaterMaskFile = "water.mask";
     private static string job;
+    private static readonly object progressLock = new object();
+    private static readonly Stopwatch progressClock = Stopwatch.StartNew();
+    private static long lastProgressWrite = -1000;
+    private static string lastProgress;
+    private static bool worldComplete;
+
+    private struct RoadCandidate
+    {
+        public Vector2i Position;
+        public float Distance;
+        public int Order;
+    }
 
     public void InitMod(Mod mod)
     {
@@ -26,16 +41,126 @@ public sealed class WorldBridge : IModApi
             Patch(harmony, "GenerateTerrainLast", nameof(AfterFeatures));
             Patch(harmony, "DrawRoads", nameof(AfterRoads), typeof(Color32[]));
             Patch(harmony, "FinalizeWater", nameof(AfterWater));
+            harmony.Patch(AccessTools.DeclaredMethod(typeof(WorldBuilder), "SetTaskMessage"),
+                postfix: new HarmonyMethod(typeof(WorldBridge), nameof(TaskProgress)));
+            harmony.Patch(AccessTools.DeclaredMethod(typeof(WorldBuilder), "SetMessage"),
+                prefix: new HarmonyMethod(typeof(WorldBridge), nameof(MainThreadProgress)));
+            harmony.Patch(AccessTools.DeclaredMethod(typeof(HighwayPlanner), "RunTownshipDirtRoads"),
+                prefix: new HarmonyMethod(typeof(WorldBridge), nameof(PlanDirtRoads)));
+            harmony.Patch(AccessTools.DeclaredMethod(typeof(World), "LoadWorld"),
+                postfix: new HarmonyMethod(typeof(WorldBridge), nameof(AfterWorldLoaded)));
             harmony.Patch(AccessTools.DeclaredMethod(typeof(WorldDecoratorPOIFromImage), "InitData"),
                 prefix: new HarmonyMethod(typeof(WorldBridge), nameof(BeforeWaterProcessing)));
             ModEvents.CreateWorldDone.RegisterHandler(OnWorldCreated);
             File.WriteAllText(Path.Combine(job, "bridge.ready"), "ready");
+            ReportProgress("Game engine ready; starting world generation", true);
         }
         catch (Exception ex)
         {
             File.WriteAllText(Path.Combine(job, "bridge.error"), ex.ToString());
             throw;
         }
+    }
+
+    private static void TaskProgress(string _message)
+    {
+        ReportProgress(_message);
+    }
+
+    private static void MainThreadProgress(WorldBuilder __instance, string _message)
+    {
+        // TaskMessageUpdate repeats an old task string while other coroutines
+        // (e.g. wilderness paths) report their own progress via SetMessage.
+        if (_message != __instance.taskMessage)
+            ReportProgress(_message);
+    }
+
+    private static void ReportProgress(string message, bool force = false)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+            return;
+        message = message.Replace('\r', ' ').Replace('\n', ' ');
+        lock (progressLock)
+        {
+            // Some native loops report every ten candidates. Keep progress I/O bounded.
+            if (!force && (message == lastProgress || progressClock.ElapsedMilliseconds - lastProgressWrite < 500))
+                return;
+            try
+            {
+                File.WriteAllText(Path.Combine(job, "bridge.progress"), message);
+                lastProgress = message;
+                lastProgressWrite = progressClock.ElapsedMilliseconds;
+            }
+            catch (IOException) { } // A reader may briefly hold the status file open.
+        }
+    }
+
+    private static bool PlanDirtRoads(HighwayPlanner __instance)
+    {
+        // The native loop runs A* for every successively closer highway point.
+        // Inspect points nearest-first instead: the first reachable point is the
+        // same nearest reachable endpoint, without thousands of redundant A* runs.
+        var world = __instance.worldBuilder;
+        var towns = world.Townships.FindAll(town => !town.Data.SpawnGateway);
+        var clock = Stopwatch.StartNew();
+        int tests = 0;
+        int connected = 0;
+        for (int t = 0; t < towns.Count; t++)
+        {
+            var town = towns[t];
+            foreach (var exit in town.GetUnusedTownExits())
+            {
+                var candidates = new List<RoadCandidate>();
+                foreach (var highway in world.highwayPaths)
+                {
+                    if (highway.isCountryRoad)
+                        continue;
+                    foreach (var point in highway.FinalPathPoints)
+                    {
+                        var position = new Vector2i(Utils.Fastfloor(point.x), Utils.Fastfloor(point.y));
+                        candidates.Add(new RoadCandidate { Position = position,
+                            Distance = Vector2i.DistanceSqr(exit, position), Order = candidates.Count });
+                    }
+                }
+                candidates.Sort((a, b) => {
+                    int distance = a.Distance.CompareTo(b.Distance);
+                    return distance != 0 ? distance : a.Order.CompareTo(b.Order);
+                });
+                var unreachable = new HashSet<Vector2i>();
+                foreach (var candidate in candidates)
+                {
+                    if (world.IsCanceled)
+                        return false;
+                    // GetPathCost quantizes endpoints to ten-block pathing cells.
+                    if (!unreachable.Add(candidate.Position / 10))
+                        continue;
+                    tests++;
+                    world.SetTaskMessage(string.Format("Connecting rural dirt roads: settlement {0}/{1}, route checks {2}",
+                        t + 1, towns.Count, tests));
+                    if (world.PathingUtils.GetPathCost(exit, candidate.Position, true) <= 0)
+                        continue;
+                    var path = new WorldGenerationEngineFinal.Path(world, exit, candidate.Position, 2, true);
+                    if (path.IsValid)
+                    {
+                        foreach (var tile in town.Streets.Values)
+                            for (int direction = 0; direction < 4; direction++)
+                                if (Vector2i.Distance(tile.GetHighwayExitPos(direction), exit) < 10f)
+                                    tile.SetExitUsed(direction);
+                        world.highwayPaths.Add(path);
+                        connected++;
+                    }
+                    else
+                        path.Cleanup();
+                    break;
+                }
+            }
+        }
+        string summary = string.Format("Rural dirt roads complete: {0} connections, {1} route checks in {2:F1}s",
+            connected, tests, clock.Elapsed.TotalSeconds);
+        Log.Out("[REA Map Maker] " + summary);
+        world.SetTaskMessage(summary);
+        ReportProgress(summary, true);
+        return false;
     }
 
     private static void Patch(Harmony harmony, string method, string postfix, params Type[] arguments)
@@ -83,6 +208,7 @@ public sealed class WorldBridge : IModApi
 
     private static void BeforeWaterProcessing(WorldDecoratorPOIFromImage __instance)
     {
+        ReportProgress("Processing terrain, POIs and shallow water", true);
         var texture = __instance.splat4Tex;
         if (texture == null || __instance.heightMap == null)
             return;
@@ -177,6 +303,33 @@ public sealed class WorldBridge : IModApi
 
     private static void OnWorldCreated(ref ModEvents.SCreateWorldDoneData data)
     {
+        CompleteWorld();
+    }
+
+    private static void AfterWorldLoaded(ref IEnumerator __result)
+    {
+        __result = FinishWorldLoad(__result);
+    }
+
+    private static IEnumerator FinishWorldLoad(IEnumerator original)
+    {
+        // Unity executes nested enumerators to completion before resuming here.
+        // World.LoadWorld writes the processed layers and checksums. Later
+        // createWorld steps initialize weather/graphics that previews do not use.
+        yield return original;
+        CompleteWorld();
+        // Keep the parent createWorld coroutine from starting gameplay systems
+        // during the frame between Application.Quit and actual shutdown.
+        while (true)
+            yield return null;
+    }
+
+    private static void CompleteWorld()
+    {
+        if (worldComplete)
+            return;
+        worldComplete = true;
+        ReportProgress("World files complete; shutting down the game engine", true);
         File.WriteAllText(Path.Combine(job, "world.ready"), GamePrefs.GetString(EnumGamePrefs.GameWorld));
         Application.Quit();
     }
